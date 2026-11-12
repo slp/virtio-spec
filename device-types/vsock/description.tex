@@ -20,6 +20,7 @@ Ethernet or IP protocols.
 \item[VIRTIO_VSOCK_F_STREAM (0)] stream socket type is supported.
 \item[VIRTIO_VSOCK_F_SEQPACKET (1)] seqpacket socket type is supported.
 \item[VIRTIO_VSOCK_F_NO_IMPLIED_STREAM (2)] stream socket type is not implied.
+\item[VIRTIO_VSOCK_F_DGRAM (3)] datagram socket type is supported.
 \end{description}
 
 \drivernormative{\subsubsection}{Feature bits}{Device Types / Socket Device / Feature bits}
@@ -30,9 +31,14 @@ offered by the device.
 If no feature bit has been negotiated, the driver SHOULD act as if
 VIRTIO_VSOCK_F_STREAM has been negotiated.
 
-If VIRTIO_VSOCK_F_SEQPACKET has been negotiated, but not
+If VIRTIO_VSOCK_F_SEQPACKET or VIRTIO_VSOCK_F_DGRAM has been negotiated, but not
 VIRTIO_VSOCK_F_NO_IMPLIED_STREAM, the driver MAY act as if
 VIRTIO_VSOCK_F_STREAM has also been negotiated.
+
+The driver MUST NOT transmit VIRTIO_VSOCK_TYPE_DGRAM packets unless
+VIRTIO_VSOCK_F_DGRAM has been negotiated. The driver MUST discard received
+VIRTIO_VSOCK_TYPE_DGRAM packets without a reply if the feature was not
+negotiated.
 
 \devicenormative{\subsubsection}{Feature bits}{Device Types / Socket Device / Feature bits}
 
@@ -41,9 +47,14 @@ The device SHOULD offer the VIRTIO_VSOCK_F_NO_IMPLIED_STREAM feature.
 If no feature bit has been negotiated, the device SHOULD act as if
 VIRTIO_VSOCK_F_STREAM has been negotiated.
 
-If VIRTIO_VSOCK_F_SEQPACKET has been negotiated, but not
+If VIRTIO_VSOCK_F_SEQPACKET or VIRTIO_VSOCK_F_DGRAM has been negotiated, but not
 VIRTIO_VSOCK_F_NO_IMPLIED_STREAM, the device MAY act as if
 VIRTIO_VSOCK_F_STREAM has also been negotiated.
+
+The device MUST NOT transmit VIRTIO_VSOCK_TYPE_DGRAM packets unless
+VIRTIO_VSOCK_F_DGRAM has been negotiated. The device MUST discard received
+VIRTIO_VSOCK_TYPE_DGRAM packets without a reply if the feature was not
+negotiated.
 
 \subsection{Device configuration layout}\label{sec:Device Types / Socket Device / Device configuration layout}
 
@@ -167,12 +178,15 @@ Flows are identified by a (source, destination) address tuple.  An address
 consists of a (cid, port number) tuple. The header fields used for this are
 \field{src_cid}, \field{src_port}, \field{dst_cid}, and \field{dst_port}.
 
-Currently stream and seqpacket sockets are supported. \field{type} is 1 (VIRTIO_VSOCK_TYPE_STREAM)
-for stream socket types, and 2 (VIRTIO_VSOCK_TYPE_SEQPACKET) for seqpacket socket types.
+Stream, seqpacket, and datagram sockets are supported. \field{type} is 1
+(VIRTIO_VSOCK_TYPE_STREAM) for stream sockets, 2
+(VIRTIO_VSOCK_TYPE_SEQPACKET) for seqpacket sockets, and 3
+(VIRTIO_VSOCK_TYPE_DGRAM) for datagram sockets.
 
 \begin{lstlisting}
 #define VIRTIO_VSOCK_TYPE_STREAM    1
 #define VIRTIO_VSOCK_TYPE_SEQPACKET 2
+#define VIRTIO_VSOCK_TYPE_DGRAM     3
 \end{lstlisting}
 
 Stream sockets provide in-order, guaranteed, connection-oriented delivery
@@ -181,9 +195,9 @@ connection-oriented delivery with message and record boundaries.
 
 \subsubsection{Buffer Space Management}\label{sec:Device Types / Socket Device / Device Operation / Buffer Space Management}
 \field{buf_alloc} and \field{fwd_cnt} are used for buffer space management of
-stream sockets. The guest and the device publish how much buffer space is
-available per socket. Only payload bytes are counted and header bytes are not
-included. This facilitates flow control so data is never dropped.
+stream and seqpacket sockets. The guest and the device publish how much buffer
+space is available per socket. Only payload bytes are counted and header bytes
+are not included. This facilitates flow control so data is never dropped.
 
 \field{buf_alloc} is the total receive buffer space, in bytes, for this socket.
 This includes both free and in-use buffers. \field{fwd_cnt} is the free-running
@@ -204,18 +218,18 @@ previously receiving a VIRTIO_VSOCK_OP_CREDIT_REQUEST packet. This allows
 communicating updates any time a change in buffer space occurs.
 
 \drivernormative{\paragraph}{Device Operation: Buffer Space Management}{Device Types / Socket Device / Device Operation / Buffer Space Management}
-VIRTIO_VSOCK_OP_RW data packets MUST only be transmitted when the peer has
-sufficient free buffer space for the payload.
+VIRTIO_VSOCK_OP_RW data packets for stream and seqpacket sockets MUST only
+be transmitted when the peer has sufficient free buffer space for the payload.
 
-All packets associated with a stream flow MUST contain valid information in
-\field{buf_alloc} and \field{fwd_cnt} fields.
+All packets associated with a stream or seqpacket flow MUST contain valid
+information in \field{buf_alloc} and \field{fwd_cnt} fields.
 
 \devicenormative{\paragraph}{Device Operation: Buffer Space Management}{Device Types / Socket Device / Device Operation / Buffer Space Management}
-VIRTIO_VSOCK_OP_RW data packets MUST only be transmitted when the peer has
-sufficient free buffer space for the payload.
+VIRTIO_VSOCK_OP_RW data packets for stream and seqpacket sockets MUST only
+be transmitted when the peer has sufficient free buffer space for the payload.
 
-All packets associated with a stream flow MUST contain valid information in
-\field{buf_alloc} and \field{fwd_cnt} fields.
+All packets associated with a stream or seqpacket flow MUST contain valid
+information in \field{buf_alloc} and \field{fwd_cnt} fields.
 
 \subsubsection{Receive and Transmit}\label{sec:Device Types / Socket Device / Device Operation / Receive and Transmit}
 The driver enqueues outgoing packets to the tx virtqueue and incoming packet
@@ -298,6 +312,91 @@ bit (bit 1) set in the \field{flags} of packet's header.
 #define VIRTIO_VSOCK_SEQ_EOM (1 << 0)
 #define VIRTIO_VSOCK_SEQ_EOR (1 << 1)
 \end{lstlisting}
+
+\subsubsection{Datagram Sockets}\label{sec:Device Types / Socket Device / Device Operation / Datagram Sockets}
+
+Datagram sockets exchange connectionless messages. A datagram contains between
+zero and 65536 payload bytes. The datagram type uses only
+VIRTIO_VSOCK_OP_RW packets; it does not use connection setup, shutdown, or
+credit operations. Delivery is best effort: there is no acknowledgement,
+retransmission, or credit-based flow control.
+
+On the tx virtqueue, one packet carries one complete datagram. On the rx
+virtqueue, the device can split a datagram across multiple receive buffers.
+Each fragment has its own packet header, and its \field{len} is the number
+of payload bytes in that fragment. The sum of the fragment lengths is the
+datagram length. The first fragment has VIRTIO_VSOCK_DGRAM_START set in
+\field{flags}; the last has VIRTIO_VSOCK_DGRAM_EOM set. A datagram in one
+packet has both flags set, including when its length is zero. EOM uses the
+same bit as VIRTIO_VSOCK_SEQ_EOM; the other seqpacket flag is not used for
+datagrams.
+
+\begin{lstlisting}
+#define VIRTIO_VSOCK_DGRAM_EOM   (1 << 0)
+#define VIRTIO_VSOCK_DGRAM_START (1 << 2)
+\end{lstlisting}
+
+The fragments of a datagram occur consecutively in rx virtqueue completion
+order. They have identical \field{src_cid}, \field{dst_cid},
+\field{src_port}, and \field{dst_port} values. A datagram has at most 64
+fragments. A fragment without EOM has a nonzero \field{len}. A new START
+abandons any incomplete datagram.
+
+The \field{buf_alloc} and \field{fwd_cnt} fields do not provide datagram
+flow control. A datagram that cannot be delivered, for example because no
+destination socket or receive buffer space is available, is discarded
+without a VIRTIO_VSOCK_OP_RST reply.
+
+\drivernormative{\paragraph}{Device Operation: Datagram Sockets}{Device Types / Socket Device / Device Operation / Datagram Sockets}
+
+The driver MUST transmit each datagram as exactly one VIRTIO_VSOCK_OP_RW
+packet on the tx virtqueue. It MUST set both VIRTIO_VSOCK_DGRAM_START and
+VIRTIO_VSOCK_DGRAM_EOM in \field{flags}, with no other bits, set \field{len}
+to the datagram length, and set \field{buf_alloc} and \field{fwd_cnt} to zero.
+The driver MUST NOT transmit a datagram longer than 65536 bytes.
+
+When VIRTIO_VSOCK_F_DGRAM is negotiated, each rx virtqueue buffer supplied
+by the driver MUST have room for the header and at least 1024 payload bytes.
+The driver MUST discard a received datagram packet whose \field{dst_cid}
+differs from the current \field{guest_cid} configuration value.
+The driver MUST reassemble consecutive fragments with matching address
+fields and MUST NOT deliver a partial datagram. It MUST discard an orphaned
+fragment, a fragment with an unsupported flag or operation, and any
+incomplete datagram interrupted by a new START or an unrelated packet. It
+MUST discard a datagram if its total length exceeds 65536 bytes or it has
+more than 64 fragments.
+
+The driver MUST ignore \field{buf_alloc} and \field{fwd_cnt} in received
+datagram packets. It MAY discard a datagram when receive resources are
+insufficient, and MUST NOT send a VIRTIO_VSOCK_OP_RST reply for an
+undeliverable datagram.
+
+\devicenormative{\paragraph}{Device Operation: Datagram Sockets}{Device Types / Socket Device / Device Operation / Datagram Sockets}
+
+The device MUST treat a VIRTIO_VSOCK_TYPE_DGRAM packet on the tx virtqueue
+as one complete datagram only if its operation is VIRTIO_VSOCK_OP_RW, both
+VIRTIO_VSOCK_DGRAM_START and VIRTIO_VSOCK_DGRAM_EOM are set in
+\field{flags} with no other bits, and \field{len} is at most 65536. It MUST
+discard other datagram packets without a VIRTIO_VSOCK_OP_RST reply.
+The device MUST discard a datagram packet whose \field{src_cid} differs
+from the current \field{guest_cid} configuration value.
+
+The device MAY split a datagram across rx virtqueue buffers. It MUST use no
+more than 64 consecutive packets with a total payload length of no more
+than 65536 bytes. Each packet MUST have type VIRTIO_VSOCK_TYPE_DGRAM and
+operation VIRTIO_VSOCK_OP_RW. The device MUST set
+VIRTIO_VSOCK_DGRAM_START only on the first packet and
+VIRTIO_VSOCK_DGRAM_EOM only on the last packet, with no other \field{flags}
+bits. It MUST set \field{len} to that packet's payload length, keep the
+address fields identical across fragments, set \field{dst_cid} to the
+current \field{guest_cid} configuration value, and set \field{buf_alloc}
+and \field{fwd_cnt} to zero. A non-final fragment MUST have a nonzero
+\field{len}.
+
+The device MUST ignore \field{buf_alloc} and \field{fwd_cnt} in received
+datagram packets. It MAY discard a datagram when receive resources are
+insufficient, and MUST NOT send a VIRTIO_VSOCK_OP_RST reply for an
+undeliverable datagram.
 
 \subsubsection{Device Events}\label{sec:Device Types / Socket Device / Device Operation / Device Events}
 
